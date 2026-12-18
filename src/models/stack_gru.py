@@ -377,6 +377,7 @@ class StackAugmentedGRU(nn.Module):
         max_len: int = 120,
         temperature: float = 1.0,
         device: torch.device | None = None,
+        ref_net: StackAugmentedGRU | None = None
     ) -> dict[str, torch.Tensor]:
         """Autoregressively sample token sequences starting from ``bos_idx``.
 
@@ -390,6 +391,7 @@ class StackAugmentedGRU(nn.Module):
             max_len: Maximum number of generated tokens (excluding initial BOS).
             temperature: Softmax sampling temperature (> 0).
             device: Target device. If ``None``, inferred from model parameters.
+            ref_net: if not None, returns also log probs on reference network
 
         Returns:
             Dictionary containing:
@@ -399,6 +401,7 @@ class StackAugmentedGRU(nn.Module):
                 - ``lengths``: ``torch.long`` tensor of shape ``(B,)`` counting
                   active (unmasked) steps up to and including ``eos_idx``.
                 - ``mask``: ``torch.bool`` tensor of shape ``(B, T_gen)``.
+                - ``log_probs_ref``: probabilities on reference network, if it is not None
         """
         if batch_size <= 0:
             raise ValueError(f"batch_size must be positive, got {batch_size}.")
@@ -411,6 +414,8 @@ class StackAugmentedGRU(nn.Module):
             next(self.parameters()).device if device is None else torch.device(device)
         )
         h, stack = self.init_state(batch_size, device=target_device)
+        if ref_net is not None:
+            h_ref, stack_ref = ref_net.init_state(batch_size, device=target_device)
         x_t = torch.full(
             (batch_size,), self.bos_idx, dtype=torch.long, device=target_device
         )
@@ -421,6 +426,7 @@ class StackAugmentedGRU(nn.Module):
 
         tokens_list: list[torch.Tensor] = []
         log_probs_list: list[torch.Tensor] = []
+        log_probs_ref_list: list[torch.Tensor] = []
         entropies_list: list[torch.Tensor] = []
         mask_list: list[torch.Tensor] = []
 
@@ -433,10 +439,20 @@ class StackAugmentedGRU(nn.Module):
             step_log_prob = dist.log_prob(sampled)
             step_entropy = dist.entropy()
 
+            if ref_net is not None:
+                with torch.no_grad():
+                    logits_ref, h_ref, stack_ref = ref_net.step(x_t, h_ref, stack_ref)
+                scaled_logits_ref = logits_ref / temperature if temperature != 1.0 else logits_ref
+                dist_ref = Categorical(logits=scaled_logits_ref)
+                step_log_prob_ref = dist_ref.log_prob(sampled)
+
             token_t = torch.where(active, sampled, pad_tokens)
             zero_val = torch.zeros_like(step_log_prob)
             log_prob_t = torch.where(active, step_log_prob, zero_val)
             entropy_t = torch.where(active, step_entropy, zero_val)
+            if ref_net is not None:
+                log_prob_ref_t = torch.where(active, step_log_prob_ref, zero_val)
+                log_probs_ref_list.append(log_prob_ref_t)
 
             tokens_list.append(token_t)
             log_probs_list.append(log_prob_t)
@@ -454,13 +470,16 @@ class StackAugmentedGRU(nn.Module):
         mask = torch.stack(mask_list, dim=1)
         lengths = mask.sum(dim=1, dtype=torch.long)
 
-        return {
+        res = {
             "tokens": tokens,
             "log_probs": log_probs,
             "entropies": entropies,
             "lengths": lengths,
             "mask": mask,
         }
+        if ref_net is not None:
+            res["log_probs_ref"] = torch.stack(log_probs_ref_list, dim=1)
+        return res
 
     def save_checkpoint(self, path: str | Path) -> None:
         """Save model configuration and weights to a checkpoint file.
